@@ -1,8 +1,4 @@
 # DryEye Analytics — Streamlit
-
-Konversi dashboard **dryeye-dashboard** (React + TypeScript + Vite + Tailwind) menjadi aplikasi **Python Streamlit**.
-Tidak memerlukan Node.js, npm, maupun build frontend. Isi data, algoritma, dan hasil perhitungan **tidak diubah** — hanya lapisan UI yang diganti.
-
 ## Menjalankan (Windows)
 
 ```bat
