@@ -1,5 +1,5 @@
 import random
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 import pandas as pd
 import plotly.graph_objects as go
@@ -12,6 +12,19 @@ from components.theme import C, badge, callout, card, esc, html, page_header, se
 from utils.data_loader import load_analytics, load_model, load_raw, DataLoadError
 from utils.formatting import pct
 from utils.model_utils import predict, preprocess
+
+# Zona waktu WIB (UTC+7). Server hosting biasanya memakai UTC, jadi waktu harus
+# dibuat eksplisit. Fallback dipakai jika database zona waktu (tzdata) tidak ada.
+try:
+    from zoneinfo import ZoneInfo
+    WIB = ZoneInfo("Asia/Jakarta")
+except Exception:  # noqa: BLE001
+    WIB = timezone(timedelta(hours=7))
+
+
+def now_wib() -> str:
+    return datetime.now(WIB).strftime("%H:%M:%S")
+
 
 d = load_analytics()
 try:
@@ -130,7 +143,7 @@ def do_predict():
         return
     r = predict(model, preprocess(model, form))
     ss.pr_res = r
-    ss.pr_hist.insert(0, {"no": len(ss.pr_hist) + 1, "time": datetime.now().strftime("%H:%M:%S"), **form,
+    ss.pr_hist.insert(0, {"no": len(ss.pr_hist) + 1, "time": now_wib(), **form,
                           "result": "Dry Eye (+1)" if r["label"] == 1 else "No Dry Eye (−1)",
                           "prob": round(r["prob_pos"] * 100, 2), "conf": round(r["confidence"] * 100, 2)})
     st.toast(f"Prediksi selesai: {'Dry Eye' if r['label'] == 1 else 'No Dry Eye'} · P(Dry Eye) {r['prob_pos'] * 100:.1f}%", icon=":material/check_circle:")
