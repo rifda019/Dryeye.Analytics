@@ -1,14 +1,89 @@
+import numpy as np
 import pandas as pd
 import streamlit as st
+from imblearn.over_sampling import SMOTE
+from sklearn.ensemble import AdaBoostClassifier
+from sklearn.metrics import accuracy_score
+from sklearn.model_selection import StratifiedKFold
+from sklearn.tree import DecisionTreeClassifier
 
 from components.charts import bars, donut, show
 from components.tables import data_grid, preview_table
 from components.theme import C, badge, callout, card, esc, flow_strip, html, kv_list, page_header, section_title, seg, stat_row
-from utils.data_loader import load_analytics
-from utils.formatting import n
+from utils.data_loader import load_analytics, load_model, load_raw
+from utils.formatting import n, pct
 
 d = load_analytics()
 s = d["smote"]
+
+# BEGIN-CV-HELPERS
+NUM_COLS = ["Age", "Height", "Weight", "Sleep duration", "Sleep quality", "Stress level", "Systolic", "Diastolic", "Heart rate",
+            "Daily steps", "Physical activity", "Average screen time"]
+YN_COLS = ["Sleep disorder", "Wake up during night", "Feel sleepy during day", "Caffeine consumption", "Alcohol consumption", "Smoking",
+           "Medical issue", "Ongoing medication", "Smart device before bed", "Blue-light filter", "Discomfort Eye-strain",
+           "Redness in eye", "Itchiness/Irritation in eye"]
+
+
+def _features(raw: pd.DataFrame):
+    """Dataset mentah -> (X, y). Gender M=1, Y/N -> 1/0, tekanan darah dipecah, y: Y=+1 / N=-1."""
+    df = raw.copy()
+    bp = df["Blood pressure"].astype(str).str.split("/", expand=True)
+    df["Systolic"], df["Diastolic"] = pd.to_numeric(bp[0], errors="coerce"), pd.to_numeric(bp[1], errors="coerce")
+    X = pd.DataFrame(index=df.index)
+    X["Gender"] = (df["Gender"].astype(str).str.upper() == "M").astype(float)
+    for c in NUM_COLS:
+        X[c] = pd.to_numeric(df[c], errors="coerce")
+    for c in YN_COLS:
+        X[c] = (df[c].astype(str).str.upper() == "Y").astype(float)
+    y = np.where(df["Dry Eye Disease"].astype(str).str.upper() == "Y", 1, -1)
+    ok = X.notna().all(axis=1).to_numpy()
+    return X[ok].reset_index(drop=True), y[ok]
+
+
+def _make_prep(Xtr: pd.DataFrame):
+    """Pipeline yang sama dengan aplikasi (IQR clip -> log1p -> Min-Max), parameter dipelajari HANYA dari data training."""
+    q1, q3 = Xtr[NUM_COLS].quantile(0.25), Xtr[NUM_COLS].quantile(0.75)
+    lo, hi = q1 - 1.5 * (q3 - q1), q3 + 1.5 * (q3 - q1)
+
+    def base(X):
+        Z = X.copy()
+        Z[NUM_COLS] = np.log1p(Z[NUM_COLS].clip(lower=lo, upper=hi, axis=1).clip(lower=0))
+        return Z
+
+    Ztr = base(Xtr)
+    mn, mx = Ztr[NUM_COLS].min(), Ztr[NUM_COLS].max()
+    rng = (mx - mn).replace(0, 1)
+
+    def prep(X):
+        Z = base(X)
+        Z[NUM_COLS] = ((Z[NUM_COLS] - mn) / rng).clip(0, 1)
+        return Z.to_numpy(dtype=float)
+
+    return prep
+
+
+def _ada(n_estimators: int, seed: int):
+    kw = dict(estimator=DecisionTreeClassifier(max_depth=1, random_state=seed), n_estimators=n_estimators, random_state=seed)
+    try:
+        return AdaBoostClassifier(algorithm="SAMME", **kw)
+    except TypeError:  # sklearn baru: parameter algorithm sudah dihapus (SAMME jadi default)
+        return AdaBoostClassifier(**kw)
+
+
+@st.cache_data(show_spinner="Menghitung akurasi 5-Fold sebelum & sesudah SMOTE…")
+def cv_before_after(n_estimators: int, k: int, seed: int, n_splits: int) -> list[dict]:
+    """5-Fold yang sama untuk dua skenario: tanpa SMOTE vs SMOTE hanya pada data training. Data testing tidak pernah di-SMOTE."""
+    X, y = _features(load_raw())
+    rows = []
+    for i, (tr, te) in enumerate(StratifiedKFold(n_splits, shuffle=True, random_state=seed).split(X, y), 1):
+        prep = _make_prep(X.iloc[tr])
+        Xtr, Xte, ytr, yte = prep(X.iloc[tr]), prep(X.iloc[te]), y[tr], y[te]
+        before = accuracy_score(yte, _ada(n_estimators, seed).fit(Xtr, ytr).predict(Xte))
+        Xs, ys = SMOTE(k_neighbors=k, random_state=seed).fit_resample(Xtr, ytr)
+        after = accuracy_score(yte, _ada(n_estimators, seed).fit(Xs, ys).predict(Xte))
+        rows.append(dict(fold=i, before=float(before), after=float(after), n_train=len(tr), n_train_smote=len(ys), n_test=len(te)))
+    return rows
+# END-CV-HELPERS
 page_header("SMOTE & Data Balancing", "Synthetic Minority Over-sampling Technique untuk menyeimbangkan kelas target",
             [badge(f"SMOTE benar-benar dijalankan (imbalanced-learn {d['model']['imblearn_version']})", "mint", True)])
 
@@ -56,6 +131,33 @@ with card():
     data_grid(df, "sm_cmp", "smote_comparison", page_sizes=(10,),
               display={"Before SMOTE": n, "% Before": lambda v: f"{v}%", "After SMOTE": n, "% After": lambda v: f"{v}%",
                        "Change": lambda v: f"+{n(v)}" if v > 0 else n(v)})
+
+# ---------- Akurasi sebelum vs sesudah SMOTE ----------
+with card():
+    section_title("Akurasi Sebelum vs Sesudah SMOTE", "Rata-rata akurasi 5-Fold Cross Validation pada model AdaBoost + Decision Stump yang sama; data testing selalu murni (tidak di-SMOTE)")
+    try:
+        cvr = cv_before_after(len(load_model()["stumps"]), int(s["params"]["k_neighbors"]), int(s["params"]["random_state"]), len(d["cv"]["folds"]))
+    except Exception as e:  # noqa: BLE001
+        cvr = None
+        st.error(f"Gagal menghitung akurasi: {e}", icon=":material/error:")
+    if cvr:
+        acc_b, acc_a = float(np.mean([r["before"] for r in cvr])), float(np.mean([r["after"] for r in cvr]))
+        base = max(d["smote"]["before"].values()) / s["samples_before"]
+        stat_row([("Akurasi sebelum SMOTE", pct(acc_b, 2), None, C["neg"]), ("Akurasi sesudah SMOTE", pct(acc_a, 2), None, C["mint"]),
+                  ("Selisih", f"{(acc_a - acc_b) * 100:+.2f} poin", "sesudah − sebelum", C["violet"]), ("Baseline kelas mayoritas", pct(base, 2))])
+        show(bars([dict(name="Sebelum SMOTE", akurasi=round(acc_b * 100, 2)), dict(name="Sesudah SMOTE", akurasi=round(acc_a * 100, 2)),
+                   dict(name="Baseline mayoritas", akurasi=round(base * 100, 2))], "name", [dict(key="akurasi", name="Akurasi (%)", color=C["pos"])],
+                  color_by_point=[C["neg"], C["mint"], C["amber"]], labels=True, height=270, y_domain=(0, 100), tick_suffix="%", legend=False), "sm_acc_cmp")
+        adf = pd.DataFrame([{"Fold": f"Fold {r['fold']}", "Akurasi sebelum SMOTE": f"{r['before'] * 100:.2f}%", "Akurasi sesudah SMOTE": f"{r['after'] * 100:.2f}%",
+                             "Selisih (poin)": f"{(r['after'] - r['before']) * 100:+.2f}", "Training": n(r["n_train"]),
+                             "Training setelah SMOTE": n(r["n_train_smote"]), "Testing": n(r["n_test"])} for r in cvr])
+        data_grid(adf, "sm_acc_fold", "smote_accuracy_per_fold", page_sizes=(5,), default_page_size=5)
+        if acc_a < acc_b:
+            st.info("Akurasi sesudah SMOTE lebih rendah karena data testing tetap tidak seimbang: SMOTE membuat model lebih peka pada kelas minoritas, "
+                    "sehingga sebagian prediksi kelas mayoritas bergeser. Akurasi saja tidak cukup; lihat juga recall dan F1.", icon=":material/info:")
+        stored = d["cv"]["summary"].get("mean_accuracy")
+        st.caption("Dihitung langsung dari dataset asli dengan pipeline yang sama (IQR clip → log1p → Min-Max, parameter dipelajari dari data training tiap fold)."
+                   + (f" Akurasi 5-Fold tersimpan di analitik: {pct(stored, 2)}; selisih kecil dapat terjadi karena pembagian fold berbeda." if stored is not None else ""))
 
 c1, c2 = st.columns(2)
 with c1, card():
